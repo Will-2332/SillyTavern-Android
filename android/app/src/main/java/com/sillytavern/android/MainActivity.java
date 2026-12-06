@@ -5,6 +5,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -52,6 +53,7 @@ public class MainActivity extends BridgeActivity {
     private static final int FILE_CHOOSER_RESULT_CODE = 1;
     private static final int NOTIFICATION_PERMISSION_REQUEST_CODE = 2;
     private ValueCallback<Uri[]> filePathCallback;
+    private boolean fileChooserAllowsMultiple = false;
     private static final String PREFS_NAME = "SillyTavernPrefs";
     private static final String KEY_AUTH_USER = "auth_user";
     private static final String KEY_AUTH_PASS = "auth_pass";
@@ -343,6 +345,7 @@ public class MainActivity extends BridgeActivity {
         webView.addJavascriptInterface(new UIBridge(this), "UIBridge");
         webView.addJavascriptInterface(new GenerationBridge(this), "GenerationBridge");
         webView.addJavascriptInterface(new NotificationBridge(this), "NotificationBridge");
+        webView.addJavascriptInterface(new FileDownloads.Bridge(this), "DownloadBridge");
 
         // Sync background service state. The keep-alive is only needed once the app
         // leaves the foreground, so it's started from onPause, not here.
@@ -395,7 +398,15 @@ public class MainActivity extends BridgeActivity {
 
                 DiagLog.add("page finished: " + Uri.parse(url).getHost());
                 view.evaluateJavascript(GENERATION_HOOK_JS, null);
+                view.evaluateJavascript(FileDownloads.HOOK_JS, null);
             }
+        });
+
+        // Without a DownloadListener the WebView silently drops every download.
+        webView.setDownloadListener((url, userAgent, contentDisposition, mimeType, contentLength) -> {
+            SharedPreferences prefs = getSafeSharedPreferences(MainActivity.this);
+            FileDownloads.onDownloadStart(MainActivity.this, webView, url, userAgent, contentDisposition,
+                    mimeType, prefs.getString(KEY_AUTH_USER, null), prefs.getString(KEY_AUTH_PASS, null));
         });
 
         // Set a custom WebChromeClient to handle permission requests and file selection
@@ -415,7 +426,21 @@ public class MainActivity extends BridgeActivity {
                 }
                 MainActivity.this.filePathCallback = filePathCallback;
 
-                Intent intent = fileChooserParams.createIntent();
+                // FileChooserParams.createIntent() never asks for multiple files and uses
+                // only the first accept entry as a MIME type (".json" is not one), so
+                // build the picker intent ourselves.
+                fileChooserAllowsMultiple =
+                        fileChooserParams.getMode() == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE;
+                Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                String[] mimeTypes = pickerMimeTypes(fileChooserParams.getAcceptTypes());
+                if (mimeTypes.length == 1) {
+                    intent.setType(mimeTypes[0]);
+                } else {
+                    intent.setType("*/*");
+                    if (mimeTypes.length > 1) intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes);
+                }
+                if (fileChooserAllowsMultiple) intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 try {
                     startActivityForResult(intent, FILE_CHOOSER_RESULT_CODE);
                 } catch (Exception e) {
@@ -757,8 +782,42 @@ public class MainActivity extends BridgeActivity {
         if (requestCode == FILE_CHOOSER_RESULT_CODE) {
             if (filePathCallback == null)
                 return;
-            filePathCallback.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data));
+            filePathCallback.onReceiveValue(pickedFiles(resultCode, data));
             filePathCallback = null;
         }
+    }
+
+    // A multi-select picker returns its files in ClipData, often with no getData(),
+    // which FileChooserParams.parseResult() reads as "nothing picked".
+    private Uri[] pickedFiles(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null) return null;
+        ClipData clip = data.getClipData();
+        if (clip != null && clip.getItemCount() > 0) {
+            int count = fileChooserAllowsMultiple ? clip.getItemCount() : 1;
+            java.util.List<Uri> uris = new java.util.ArrayList<>();
+            for (int i = 0; i < count; i++) {
+                Uri uri = clip.getItemAt(i).getUri();
+                if (uri != null) uris.add(uri);
+            }
+            if (!uris.isEmpty()) return uris.toArray(new Uri[0]);
+        }
+        return data.getData() != null ? new Uri[]{data.getData()} : null;
+    }
+
+    // Filter the picker by type only when every accept entry is a real MIME type
+    // (like "image/*"). Extensions such as ".json", ".jsonl" or ".charx" map to
+    // MIME types that file providers report inconsistently, and filtering on them
+    // greys out the very files SillyTavern wants, so those show all files.
+    private static String[] pickerMimeTypes(String[] acceptTypes) {
+        java.util.List<String> types = new java.util.ArrayList<>();
+        if (acceptTypes != null) {
+            for (String raw : acceptTypes) {
+                String type = raw == null ? "" : raw.trim().toLowerCase();
+                if (type.isEmpty()) continue;
+                if (!type.contains("/") || type.startsWith(".")) return new String[0];
+                if (!types.contains(type)) types.add(type);
+            }
+        }
+        return types.toArray(new String[0]);
     }
 }
