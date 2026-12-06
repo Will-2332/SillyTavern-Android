@@ -107,7 +107,9 @@ final class FileDownloads {
             String cookies = CookieManager.getInstance().getCookie(url);
             if (cookies != null) request.addRequestHeader("Cookie", cookies);
             if (userAgent != null) request.addRequestHeader("User-Agent", userAgent);
-            if (authUser != null && !authUser.isEmpty() && authPass != null) {
+            // Only send the saved login to the server the page came from, never to a third-party host.
+            if (authUser != null && !authUser.isEmpty() && authPass != null
+                    && sameOrigin(url, webView.getUrl())) {
                 String token = Base64.encodeToString(
                         (authUser + ":" + authPass).getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
                 request.addRequestHeader("Authorization", "Basic " + token);
@@ -121,6 +123,20 @@ final class FileDownloads {
         } catch (Exception e) {
             toast(activity, "Download failed: " + e.getMessage());
         }
+    }
+
+    static boolean sameOrigin(String a, String b) {
+        if (a == null || b == null) return false;
+        Uri x = Uri.parse(a), y = Uri.parse(b);
+        if (x.getScheme() == null || x.getHost() == null || y.getHost() == null) return false;
+        return x.getScheme().equalsIgnoreCase(y.getScheme())
+                && x.getHost().equalsIgnoreCase(y.getHost())
+                && effectivePort(x) == effectivePort(y);
+    }
+
+    private static int effectivePort(Uri u) {
+        if (u.getPort() != -1) return u.getPort();
+        return "https".equalsIgnoreCase(u.getScheme()) ? 443 : 80;
     }
 
     /** Before Android 10, writing to the shared Downloads folder needs the storage permission. */
